@@ -5,8 +5,8 @@ pool:
   vmImage: 'ubuntu-latest'
 
 variables:
-  resourceGroup: 'RG-PKAPP-DEV'
-  nsgName: 'nsg-frontend-dev'
+  resourceGroup: 'RG-PKAPP-UAT'
+  nsgName: 'nsg-frontend-uat'
   ruleName: 'Allow-ADO-Agent-$(Build.BuildId)-$(System.JobAttempt)'
   artifactName: 'devops-insider-artifacts'
 
@@ -81,13 +81,13 @@ stages:
 # ========================================
 
 - stage: deploy
-  displayName: Deploy Stage
+  displayName: Deploy UAT Stage
   dependsOn: build
-  condition: succeeded()
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/release/v1.0.0'))
 
   jobs:
   - job: deploy
-    displayName: Deploy to Dev VM
+    displayName: Deploy to UAT VM
     cancelTimeoutInMinutes: 5
 
     steps:
@@ -143,7 +143,7 @@ stages:
     - task: CopyFilesOverSSH@0
       displayName: Copy Files to VM
       inputs:
-        sshEndpoint: 'PK-APP-DEV-SSH-SC'
+        sshEndpoint: 'PK-APP-UAT-SSH-SC'
         sourceFolder: '$(System.ArtifactsDirectory)/$(artifactName)'
         contents: '**'
         targetFolder: '/home/azureuser/devops-insider-$(Build.BuildId)'
@@ -156,7 +156,7 @@ stages:
     - task: SSH@0
       displayName: Deploy Application
       inputs:
-        sshEndpoint: 'PK-APP-DEV-SSH-SC'
+        sshEndpoint: 'PK-APP-UAT-SSH-SC'
         runOptions: 'inline'
         readyTimeout: '60000'
         failOnStdErr: false
