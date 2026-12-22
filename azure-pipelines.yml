@@ -1,4 +1,3 @@
-
 trigger: none
 
 pool:
@@ -77,7 +76,7 @@ stages:
 
 
 # ========================================
-# STAGE 2 - DEPLOY
+# STAGE 2 - UAT DEPLOYMENT WITH APPROVAL
 # ========================================
 
 - stage: deploy
@@ -86,216 +85,222 @@ stages:
   condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/release/v1.0.0'))
 
   jobs:
-  - job: deploy
+  - deployment: DeployUAT
     displayName: Deploy to UAT VM
+    environment: 'app-uat'
     cancelTimeoutInMinutes: 5
 
-    steps:
+    strategy:
+      runOnce:
+        deploy:
+          steps:
 
-    - checkout: none
+          - checkout: none
 
-    # Download Build Artifacts
+          - download: none
 
-    - task: DownloadBuildArtifacts@1
-      displayName: Download Artifacts
-      inputs:
-        buildType: 'current'
-        downloadType: 'single'
-        artifactName: '$(artifactName)'
-        downloadPath: '$(System.ArtifactsDirectory)'
+          # Download Build Artifacts
 
-
-    # Add Agent Public IP to NSG
-
-    - task: AzureCLI@2
-      displayName: Add Agent IP to NSG
-      inputs:
-        azureSubscription: 'PK-APP-Deployment-SRVC'
-        scriptType: 'bash'
-        scriptLocation: 'inlineScript'
-        inlineScript: |
-          set -e
-
-          AGENT_IP=$(curl -4 -fsS https://api.ipify.org)
-
-          python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$AGENT_IP"
-
-          echo "Agent Public IP: $AGENT_IP"
-
-          az network nsg rule create \
-            --resource-group "$(resourceGroup)" \
-            --nsg-name "$(nsgName)" \
-            --name "$(ruleName)" \
-            --priority 4000 \
-            --direction Inbound \
-            --access Allow \
-            --protocol Tcp \
-            --source-address-prefixes "$AGENT_IP/32" \
-            --source-port-ranges '*' \
-            --destination-address-prefixes '*' \
-            --destination-port-ranges 22
-
-          sleep 30
+          - task: DownloadBuildArtifacts@1
+            displayName: Download Artifacts
+            inputs:
+              buildType: 'current'
+              downloadType: 'single'
+              artifactName: '$(artifactName)'
+              downloadPath: '$(System.ArtifactsDirectory)'
 
 
-    # Copy Files to VM
+          # Add Agent Public IP to NSG
 
-    - task: CopyFilesOverSSH@0
-      displayName: Copy Files to VM
-      inputs:
-        sshEndpoint: 'PK-APP-UAT-SSH-SC'
-        sourceFolder: '$(System.ArtifactsDirectory)/$(artifactName)'
-        contents: '**'
-        targetFolder: '/home/azureuser/devops-insider-$(Build.BuildId)'
-        readyTimeout: '60000'
-        failOnEmptySource: true
+          - task: AzureCLI@2
+            displayName: Add Agent IP to NSG
+            inputs:
+              azureSubscription: 'PK-APP-Deployment-SRVC'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                set -e
 
+                AGENT_IP=$(curl -4 -fsS https://api.ipify.org)
 
-    # Deploy Application
+                python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$AGENT_IP"
 
-    - task: SSH@0
-      displayName: Deploy Application
-      inputs:
-        sshEndpoint: 'PK-APP-UAT-SSH-SC'
-        runOptions: 'inline'
-        readyTimeout: '60000'
-        failOnStdErr: false
-        inline: |
-          sudo -n bash -s <<'DEPLOY'
+                echo "Agent Public IP: $AGENT_IP"
 
-          set -e
-          export DEBIAN_FRONTEND=noninteractive
+                az network nsg rule create \
+                  --resource-group "$(resourceGroup)" \
+                  --nsg-name "$(nsgName)" \
+                  --name "$(ruleName)" \
+                  --priority 4000 \
+                  --direction Inbound \
+                  --access Allow \
+                  --protocol Tcp \
+                  --source-address-prefixes "$AGENT_IP/32" \
+                  --source-port-ranges '*' \
+                  --destination-address-prefixes '*' \
+                  --destination-port-ranges 22
 
-          SOURCE="/home/azureuser/devops-insider-$(Build.BuildId)"
-
-          # Install Required Packages
-
-          apt-get update
-          apt-get install -y nginx postgresql python3-venv curl
-
-          systemctl enable --now postgresql
-
-          # Configure Database
-
-          id devopsinsider >/dev/null 2>&1 || \
-            useradd -r -U -s /usr/sbin/nologin devopsinsider
-
-          cd /tmp
-
-          runuser -u postgres -- psql -tAc \
-            "SELECT 1 FROM pg_roles WHERE rolname='devopsinsider'" \
-            | grep -qx 1 || \
-            runuser -u postgres -- createuser devopsinsider
-
-          runuser -u postgres -- psql -tAc \
-            "SELECT 1 FROM pg_database WHERE datname='devopsinsider'" \
-            | grep -qx 1 || \
-            runuser -u postgres -- createdb -O devopsinsider devopsinsider
-
-          # Deploy Application Files
-
-          mkdir -p /opt/devops-insider/backend
-          mkdir -p /opt/devops-insider/database
-          mkdir -p /var/www/devops-insider
-
-          cp -r "$SOURCE/backend/." /opt/devops-insider/backend/
-          cp -r "$SOURCE/database/." /opt/devops-insider/database/
-          cp -r "$SOURCE/frontend/dist/." /var/www/devops-insider/
-
-          runuser -u devopsinsider -- psql \
-            -d devopsinsider \
-            -v ON_ERROR_STOP=1 \
-            -f /opt/devops-insider/database/init.sql
-
-          # Install Python Dependencies
-
-          python3 -m venv /opt/devops-insider/venv
-
-          /opt/devops-insider/venv/bin/python -m pip install \
-            -r /opt/devops-insider/backend/requirements.txt
-
-          # Configure Backend Service
-
-          cat > /etc/systemd/system/devops-insider.service <<'EOF'
-          [Unit]
-          Description=DevOps Insider Backend
-          After=network.target postgresql.service
-          Requires=postgresql.service
-
-          [Service]
-          User=devopsinsider
-          WorkingDirectory=/opt/devops-insider/backend
-          Environment="DATABASE_URL=postgresql:///devopsinsider"
-          ExecStart=/opt/devops-insider/venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8000
-          Restart=always
-
-          [Install]
-          WantedBy=multi-user.target
-          EOF
-
-          systemctl daemon-reload
-          systemctl enable devops-insider
-          systemctl restart devops-insider
-
-          # Configure Nginx
-
-          cp -n /etc/nginx/sites-available/default \
-                /etc/nginx/sites-available/default.original
-
-          cat > /etc/nginx/sites-available/default <<'EOF'
-          server {
-              listen 80 default_server;
-              server_name _;
-
-              root /var/www/devops-insider;
-              index index.html;
-
-              location / {
-                  try_files $uri $uri/ /index.html;
-              }
-
-              location /api/ {
-                  proxy_pass http://127.0.0.1:8000;
-              }
-          }
-          EOF
-
-          nginx -t
-          systemctl restart nginx
-
-          # Health Check
-
-          curl -fsS --retry 10 --retry-connrefused \
-            --retry-delay 3 http://127.0.0.1/api/health
-
-          echo "Deployment Successful"
-
-          DEPLOY
+                sleep 30
 
 
-    # Remove Agent Public IP from NSG
+          # Copy Files to VM
 
-    - task: AzureCLI@2
-      displayName: Remove Agent IP from NSG
-      condition: always()
-      inputs:
-        azureSubscription: 'PK-APP-Deployment-SRVC'
-        scriptType: 'bash'
-        scriptLocation: 'inlineScript'
-        inlineScript: |
-          set -e
+          - task: CopyFilesOverSSH@0
+            displayName: Copy Files to UAT VM
+            inputs:
+              sshEndpoint: 'PK-APP-UAT-SSH-SC'
+              sourceFolder: '$(System.ArtifactsDirectory)/$(artifactName)'
+              contents: '**'
+              targetFolder: '/home/azureuser/devops-insider-$(Build.BuildId)'
+              readyTimeout: '60000'
+              failOnEmptySource: true
 
-          RULE_EXISTS=$(az network nsg show \
-            --resource-group "$(resourceGroup)" \
-            --name "$(nsgName)" \
-            --query "securityRules[?name=='$(ruleName)'].name | [0]" \
-            -o tsv)
 
-          if [ -n "$RULE_EXISTS" ]; then
-            az network nsg rule delete \
-              --resource-group "$(resourceGroup)" \
-              --nsg-name "$(nsgName)" \
-              --name "$(ruleName)"
-          fi
+          # Deploy Application
 
-          echo "Temporary SSH access cleanup completed"
+          - task: SSH@0
+            displayName: Deploy Application
+            inputs:
+              sshEndpoint: 'PK-APP-UAT-SSH-SC'
+              runOptions: 'inline'
+              readyTimeout: '60000'
+              failOnStdErr: false
+              inline: |
+                sudo -n bash -s <<'DEPLOY'
+
+                set -e
+                export DEBIAN_FRONTEND=noninteractive
+
+                SOURCE="/home/azureuser/devops-insider-$(Build.BuildId)"
+
+                # Install Required Packages
+
+                apt-get update
+                apt-get install -y nginx postgresql python3-venv curl
+
+                systemctl enable --now postgresql
+
+                # Configure Database
+
+                id devopsinsider >/dev/null 2>&1 || \
+                  useradd -r -U -s /usr/sbin/nologin devopsinsider
+
+                cd /tmp
+
+                runuser -u postgres -- psql -tAc \
+                  "SELECT 1 FROM pg_roles WHERE rolname='devopsinsider'" \
+                  | grep -qx 1 || \
+                  runuser -u postgres -- createuser devopsinsider
+
+                runuser -u postgres -- psql -tAc \
+                  "SELECT 1 FROM pg_database WHERE datname='devopsinsider'" \
+                  | grep -qx 1 || \
+                  runuser -u postgres -- createdb -O devopsinsider devopsinsider
+
+                # Deploy Application Files
+
+                mkdir -p /opt/devops-insider/backend
+                mkdir -p /opt/devops-insider/database
+                mkdir -p /var/www/devops-insider
+
+                cp -r "$SOURCE/backend/." /opt/devops-insider/backend/
+                cp -r "$SOURCE/database/." /opt/devops-insider/database/
+                cp -r "$SOURCE/frontend/dist/." /var/www/devops-insider/
+
+                runuser -u devopsinsider -- psql \
+                  -d devopsinsider \
+                  -v ON_ERROR_STOP=1 \
+                  -f /opt/devops-insider/database/init.sql
+
+                # Install Python Dependencies
+
+                python3 -m venv /opt/devops-insider/venv
+
+                /opt/devops-insider/venv/bin/python -m pip install \
+                  -r /opt/devops-insider/backend/requirements.txt
+
+                # Configure Backend Service
+
+                cat > /etc/systemd/system/devops-insider.service <<'EOF'
+                [Unit]
+                Description=DevOps Insider Backend
+                After=network.target postgresql.service
+                Requires=postgresql.service
+
+                [Service]
+                User=devopsinsider
+                WorkingDirectory=/opt/devops-insider/backend
+                Environment="DATABASE_URL=postgresql:///devopsinsider"
+                ExecStart=/opt/devops-insider/venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8000
+                Restart=always
+
+                [Install]
+                WantedBy=multi-user.target
+                EOF
+
+                systemctl daemon-reload
+                systemctl enable devops-insider
+                systemctl restart devops-insider
+
+                # Configure Nginx
+
+                cp -n /etc/nginx/sites-available/default \
+                      /etc/nginx/sites-available/default.original
+
+                cat > /etc/nginx/sites-available/default <<'EOF'
+                server {
+                    listen 80 default_server;
+                    server_name _;
+
+                    root /var/www/devops-insider;
+                    index index.html;
+
+                    location / {
+                        try_files $uri $uri/ /index.html;
+                    }
+
+                    location /api/ {
+                        proxy_pass http://127.0.0.1:8000;
+                    }
+                }
+                EOF
+
+                nginx -t
+                systemctl restart nginx
+
+                # Health Check
+
+                curl -fsS --retry 10 --retry-connrefused \
+                  --retry-delay 3 http://127.0.0.1/api/health
+
+                echo "Deployment Successful"
+
+                DEPLOY
+
+
+          # Remove Agent Public IP from NSG
+
+          - task: AzureCLI@2
+            displayName: Remove Agent IP from NSG
+            condition: always()
+            inputs:
+              azureSubscription: 'PK-APP-Deployment-SRVC'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                set -e
+
+                RULE_EXISTS=$(az network nsg show \
+                  --resource-group "$(resourceGroup)" \
+                  --name "$(nsgName)" \
+                  --query "securityRules[?name=='$(ruleName)'].name | [0]" \
+                  -o tsv)
+
+                if [ -n "$RULE_EXISTS" ]; then
+                  az network nsg rule delete \
+                    --resource-group "$(resourceGroup)" \
+                    --nsg-name "$(nsgName)" \
+                    --name "$(ruleName)"
+                fi
+
+                echo "Temporary SSH access cleanup completed"
